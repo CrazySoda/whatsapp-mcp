@@ -6,6 +6,11 @@ import os.path
 import requests
 import json
 import audio
+import functools
+import sys
+
+# MCP talks over stdout; send this module's diagnostics to stderr instead.
+print = functools.partial(print, file=sys.stderr)
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
@@ -47,49 +52,77 @@ class MessageContext:
     before: List[Message]
     after: List[Message]
 
-def get_sender_name(sender_jid: str) -> str:
+WHATSAPP_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'whatsapp.db')
+
+
+def _wa_db():
+    return sqlite3.connect(f"file:{WHATSAPP_DB_PATH}?mode=ro", uri=True, timeout=5)
+
+
+def _resolve_identity(sender: str) -> Tuple[str, Optional[str]]:
+    """Map a stored sender (LID or phone, with or without @server) to (user_part, phone_number)."""
+    user = sender.split('@')[0].split(':')[0]
+    is_lid = sender.endswith('@lid')
+    phone = None if is_lid else user
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
-        cursor = conn.cursor()
-        
-        # First try matching by exact JID
-        cursor.execute("""
-            SELECT name
-            FROM chats
-            WHERE jid = ?
-            LIMIT 1
-        """, (sender_jid,))
-        
-        result = cursor.fetchone()
-        
-        # If no result, try looking for the number within JIDs
-        if not result:
-            # Extract the phone number part if it's a JID
-            if '@' in sender_jid:
-                phone_part = sender_jid.split('@')[0]
-            else:
-                phone_part = sender_jid
-                
-            cursor.execute("""
-                SELECT name
-                FROM chats
-                WHERE jid LIKE ?
-                LIMIT 1
-            """, (f"%{phone_part}%",))
-            
-            result = cursor.fetchone()
-        
-        if result and result[0]:
-            return result[0]
-        else:
-            return sender_jid
-        
+        with _wa_db() as conn:
+            row = conn.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ?", (user,)).fetchone()
+            if row:
+                phone = row[0]
+    except sqlite3.Error:
+        pass
+    return user, phone
+
+
+@functools.lru_cache(maxsize=2048)
+def get_sender_name(sender_jid: str) -> str:
+    """Best display name for a sender: saved contact name, then WhatsApp profile name, then phone."""
+    if not sender_jid:
+        return sender_jid
+    user, phone = _resolve_identity(sender_jid)
+    candidates = [f"{user}@lid"]
+    if phone:
+        candidates.insert(0, f"{phone}@s.whatsapp.net")
+    try:
+        with _wa_db() as conn:
+            for jid in candidates:
+                row = conn.execute(
+                    "SELECT full_name, first_name, business_name, push_name FROM whatsmeow_contacts WHERE their_jid = ?",
+                    (jid,),
+                ).fetchone()
+                if row:
+                    name = next((n for n in row if n), None)
+                    if name:
+                        return f"{name} (+{phone})" if phone else name
     except sqlite3.Error as e:
         print(f"Database error while getting sender name: {e}")
-        return sender_jid
-    finally:
-        if 'conn' in locals():
-            conn.close()
+    # Fall back to a direct-chat name, then the phone number.
+    try:
+        with sqlite3.connect(MESSAGES_DB_PATH) as conn:
+            # Some history-synced group messages only recorded the group itself as sender.
+            if conn.execute("SELECT 1 FROM chats WHERE jid = ?", (f"{user}@g.us",)).fetchone():
+                return "Unknown sender"
+            if phone:
+                row = conn.execute("SELECT name FROM chats WHERE jid = ?", (f"{phone}@s.whatsapp.net",)).fetchone()
+                if row and row[0]:
+                    return f"{row[0]} (+{phone})"
+    except sqlite3.Error:
+        pass
+    return f"+{phone}" if phone else sender_jid
+
+
+def sender_values_for_phone(phone_number: str) -> List[str]:
+    """All stored sender forms (phone and LID, bare and with server) for a phone number."""
+    pn = phone_number.lstrip('+').split('@')[0]
+    values = [pn, f"{pn}@s.whatsapp.net"]
+    try:
+        with _wa_db() as conn:
+            row = conn.execute("SELECT lid FROM whatsmeow_lid_map WHERE pn = ?", (pn,)).fetchone()
+            if row:
+                values += [row[0], f"{row[0]}@lid"]
+    except sqlite3.Error:
+        pass
+    return values
 
 def format_message(message: Message, show_chat_info: bool = True) -> None:
     """Print a single message with consistent formatting."""
@@ -164,8 +197,9 @@ def list_messages(
             params.append(before)
 
         if sender_phone_number:
-            where_clauses.append("messages.sender = ?")
-            params.append(sender_phone_number)
+            values = sender_values_for_phone(sender_phone_number)
+            where_clauses.append("messages.sender IN (" + ",".join("?" * len(values)) + ")")
+            params.extend(values)
             
         if chat_jid:
             where_clauses.append("messages.chat_jid = ?")
@@ -205,7 +239,7 @@ def list_messages(
             # Add context for each message
             messages_with_context = []
             for msg in result:
-                context = get_message_context(msg.id, context_before, context_after)
+                context = get_message_context(msg.id, context_before, context_after, chat_jid=msg.chat_jid)
                 messages_with_context.extend(context.before)
                 messages_with_context.append(context.message)
                 messages_with_context.extend(context.after)
@@ -226,7 +260,8 @@ def list_messages(
 def get_message_context(
     message_id: str,
     before: int = 5,
-    after: int = 5
+    after: int = 5,
+    chat_jid: Optional[str] = None
 ) -> MessageContext:
     """Get context around a specific message."""
     try:
@@ -238,8 +273,8 @@ def get_message_context(
             SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
-            WHERE messages.id = ?
-        """, (message_id,))
+            WHERE messages.id = ? AND (? IS NULL OR messages.chat_jid = ?)
+        """, (message_id, chat_jid, chat_jid))
         msg_data = cursor.fetchone()
         
         if not msg_data:
